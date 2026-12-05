@@ -7,6 +7,8 @@
 | `walk` | `configs/walk.yaml` | 跟著搖桿速度指令走路 | 速度誤差 < 0.15 m/s，跌倒率 < 5% |
 | `getup` | `configs/getup.yaml` | 跌倒後自己站起來 | 5 秒內站穩的比例 ≥ 85% |
 | `navigate` | `configs/navigate.yaml` | 繞過障礙物走到目標點 | 抵達率 ≥ 80% |
+| `terrain` | `configs/terrain.yaml` | 盲走爬樓梯、走斜坡（不看地形） | 五種地形（難度 0~5）裡最弱的一項 ≥ 80% |
+| `rough` | `configs/rough.yaml` | 在凹凸不平的地形上跟著指令走，被推也不倒 | 速度誤差 < 0.20 m/s，跌倒率 < 5% |
 
 技術組合：
 
@@ -98,6 +100,12 @@ python -m robodog.train configs/getup.yaml --name first
 python -m robodog.train configs/navigate.yaml --name first
 ```
 
+崎嶇地形：從會走路的策略接著練（先平地、再崎嶇）：
+
+```bash
+python -m robodog.train configs/rough.yaml --resume runs/walk/latest --name from-walk
+```
+
 訓練結果存在 `runs/<任務>/<時間>-<名稱>/`：
 
 ```
@@ -108,6 +116,27 @@ runs/walk/20261105-200000-first/
 └── summary.json       花了多久
 ```
 
+### 樓梯與斜坡（`terrain`）
+
+地圖是 28m × 28m，切成 4m 的區塊，每個區塊是「一種地形 × 一個難度」。地形有平地、上坡、下坡、上樓梯、下樓梯、散落的方塊；難度 0~7，樓梯每階從 2cm 到 11.8cm，斜坡從 3° 到 19.8°。機器狗隨機出生在某個區塊的中央平台，往哪個方向走都會遇到那種地形。策略和 walk、rough 一樣是盲的，所以可以直接接續它們的權重。
+
+分三個階段，由淺到深（難度用 `--set env.terrain.max_level=N` 控制）：
+
+```bash
+python -m robodog.train configs/terrain.yaml --name stage1 --resume runs/rough/latest
+python -m robodog.train configs/terrain.yaml --name stage2 --resume runs/terrain/latest --set env.terrain.max_level=5
+python -m robodog.train configs/terrain.yaml --name stage3 --resume runs/terrain/latest --set env.terrain.max_level=7 --set ppo.num_timesteps=300000000
+```
+
+驗收會列出各地形、各難度的通過率，並用「最弱的一項」當成績（取平均會被下坡這類簡單的項目墊高）：
+
+```bash
+python -m robodog.evaluate runs/terrain/latest
+python -m robodog.evaluate runs/walk/latest --on terrain     # 拿別的任務練的策略來量基準線
+```
+
+還沒練樓梯的基準線（雲端 CPU，在崎嶇地形練過的策略）：上樓梯從難度 3（每階 6.2cm）起完全過不去，上坡從難度 5（15°）起掉到 30%，其他項目大多能過。
+
 ### 常用參數
 
 | 想做的事 | 指令 |
@@ -116,6 +145,7 @@ runs/walk/20261105-200000-first/
 | 改 reward 權重做實驗 | `--set env.reward_config.scales.feet_air_time=0.3 --name airtime03` |
 | 從上次的權重繼續訓練 | `--resume runs/walk/latest` |
 | 先跑小規模確認程式沒壞（CPU 就能跑） | `--smoke` |
+| 顯示 MuJoCo Warp 的「iterations limit reached」警告（預設關閉，否則 log 會有好幾 GB） | `--set solver_warnings=true` |
 
 `runs/walk/latest` 會自動指到最新一次 walk 訓練的最後一個 checkpoint。
 
@@ -155,6 +185,36 @@ networkingMode=mirrored
 
 想在外面（不同網路）也能看，可以在電腦和手機都安裝 Tailscale，再用 Tailscale 給的 IP 連線。
 
+### 固定網址（GitHub Pages）
+
+不想每次都先啟動電腦上的監看程式，可以把訓練結果發佈成一個固定的網址：
+
+```bash
+python -m robodog.publish
+```
+
+會把 `runs/` 匯出成靜態網頁（影片、曲線、評估結果都在，只是沒有「即時」的部分），推到這個 repo 的 `gh-pages` 分支。網址是 `https://<帳號>.github.io/<repo 名>/`。
+
+- **第一次**要到 GitHub 的 Settings → Pages，Source 選「Deploy from a branch」，Branch 選 `gh-pages`、資料夾選 `/ (root)`。
+- 不同電腦可以各自發佈：網站上已經有的訓練會保留，只更新這台電腦有的。最多保留最新 30 個（`--keep` 可以改）。
+- 這個 repo 是公開的，所以網站和影片任何人都看得到。
+- 推送需要你的 GitHub 登入權限。如果跳出要密碼，GitHub 已經不收密碼了，請改用 `gh auth login` 或 Personal Access Token。
+- 想先檢查內容、不推送：`python -m robodog.publish --dry-run`。
+
+#### 自動發佈（建議）
+
+手動執行 `publish` 只會上傳「那一刻」的狀態：如果監看網站還在背景錄影，還沒錄好的影片就不會出現在固定網址上。啟動監看網站時加上 `--publish`，它就會自己幫你發佈：
+
+```bash
+python -m robodog.monitor --publish
+```
+
+- 等背景的錄影、評估**都做完**才發佈，網站上不會出現只錄了一半的狀態。
+- 只有內容有變（訓練進度、新的 checkpoint、新影片、新評估、訓練狀態改變）才發佈；兩次發佈之間至少隔 6 分鐘（`--publish-every 30` 可以改成 30 分鐘）。GitHub Pages 每小時大約只重建 10 次，不要設得比 6 分鐘更短。
+- 訓練中也會定期同步：雲端版網頁上方一樣有「即時狀態」（訓練進度、顯示卡和 CPU 狀態），進度條會依最後回報的速度推估，網頁每分鐘自動檢查新資料。
+- 監看網站最下面一行會顯示「上次自動發佈 …分鐘前」；失敗時會顯示原因，稍後自動再試。詳細紀錄在 `runs/publish.log`。
+- 一樣需要這台電腦能 `git push`（見上面的登入說明）。
+
 ### 看訓練曲線（TensorBoard）
 
 另開一個 Ubuntu 視窗：
@@ -184,6 +244,18 @@ python -m robodog.evaluate runs/walk/latest
 
 ---
 
+### 崎嶇地形的評估：走出地圖邊緣不算跌倒
+
+崎嶇地形（`rough`）只有 20 m × 20 m。評估時每個回合固定一個指令走 20 秒，直走又夠快的機器狗會走出地圖邊緣然後掉下去，那不是走路不穩。所以評估會把「倒在離邊界 0.5 m 以內」的另外算成 `edge_exit_rate`，不計入 `fall_rate`，兩個數字都會顯示。想看跌倒的細節：
+
+```bash
+python -m robodog.falls runs/rough/latest
+```
+
+它會依指令大小分組、分別在有推擠和沒推擠下量，並說明跌倒發生在哪個時間點。
+
+---
+
 ## 4. 播放
 
 ### 開 3D 視窗
@@ -202,6 +274,14 @@ walk 任務可以用鍵盤控制，先用滑鼠點一下視窗：
 | ← / → | 左轉 / 右轉 |
 | `,` / `.` | 向左 / 向右平移 |
 | `/` | 停下來 |
+
+### 量走路姿勢（步態驗收）
+
+```bash
+JAX_PLATFORMS=cpu python -m robodog.gait runs/walk/latest
+```
+
+會量四隻腳的著地比例、對角腳是否同步（小跑步 trot）、有沒有四腳同時騰空、步頻，並列出 ✅／❌ 的驗收結果，另存成該次訓練資料夾裡的 `gait.json`。訓練還在跑的時候加上 `JAX_PLATFORMS=cpu`，才不會搶顯示卡。
 
 ### 看訓練過程（每個 checkpoint 一段影片）
 
@@ -229,7 +309,9 @@ robodog/
   evaluate.py       依 PRD 的驗收標準評估
   play.py           3D 視窗 / 錄影
   progress_video.py 每個 checkpoint 錄一段影片，看訓練過程
-  monitor.py        監看網站（python -m robodog.monitor）
+  monitor.py        監看網站（python -m robodog.monitor），也能匯出成靜態網站（--export）
+  publish.py        發佈到 GitHub Pages（python -m robodog.publish）
+  gait.py           量走路姿勢（python -m robodog.gait）
   monitor_static/   監看網站的網頁
   config.py         YAML 讀取與 --set 覆寫
   policy_io.py      找 checkpoint、載入策略
@@ -311,5 +393,6 @@ python -m robodog.train configs/walk_cpu.yaml
 | P0-8 播放、鍵盤控制、mp4 | ✅ 程式完成（雲端沒有 OpenGL，畫面輸出需要在你的電腦上實測） |
 | P1-1 導航避障 | ✅ 環境完成，待實際訓練 |
 | P1-2 domain randomization | ✅ 已完成（walk / getup） |
-| P1-3 課程學習 | ⬜ 尚未做 |
+| P1-3 課程學習 | 🟡 部分完成：walk 1.0 → 1.5 m/s、平地 → 崎嶇地形（rough）都用接續訓練 |
+| 崎嶇地形 + 被推不倒（rough） | 🟡 環境與設定完成，雲端 CPU 訓練中 |
 | P1-4 記憶體不足提示 | ✅ 已完成（OOM 時提示建議的 num_envs） |
